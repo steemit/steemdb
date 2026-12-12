@@ -127,8 +127,15 @@ error-gate hold-and-retry window replay safe recovery strategies.
 Two workers run in-process (paused while catching up >1000 blocks):
 - `account_refresher` — batches `_dirty` accounts through `get_accounts`
   (500/batch), converts fields (see 02), `$unset _dirty` on success.
-- `comment_rescanner` — three queues (recent rescan / expired payout /
-  bootstrap-by-missing-depth), `get_content` backfill of dynamic fields.
+- `comment_rescanner` — three queues (recent rescan / settled payout /
+  bootstrap-by-missing-depth), `get_content` backfill of dynamic fields. The
+  payout queue is the only writer of final payout figures: it selects on
+  `created` older than 174h (168h cashout + 6h ingest buffer) within a
+  `payout_window_days` look-back, and marks each comment with
+  `payout_scanned_at` on success *and* failure so one unfetchable comment cannot
+  block the head of the queue. Its entry condition must never read a field the
+  rescan itself writes (`cashout_time`, `depth`, `pending_payout_value`, `mode`)
+  — the previous filter did, and never matched anything (06, A7).
 
 ## cmd/refresher + internal/refresher — legacy Python replacement
 

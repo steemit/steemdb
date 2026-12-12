@@ -6,6 +6,7 @@ import (
 	"time"
 
 	protocolapi "github.com/steemit/steemutil/protocol/api"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func TestProcessContent_BasicTransforms(t *testing.T) {
@@ -160,6 +161,93 @@ func TestDeduplicateComments(t *testing.T) {
 
 	if len(result) != 3 {
 		t.Errorf("expected 3 unique refs, got %d", len(result))
+	}
+}
+
+// TestDeduplicateCommentsKeepsPayoutFlag pins the one property the dedup step
+// must not lose: a comment selected by both the bootstrap queue and the payout
+// queue has to keep the payout flag, because the payout marker
+// (payout_scanned_at) is only written for refs that carry it. Keeping the first
+// occurrence's flags blindly would leave those comments outside the payout queue
+// after their first rescan — with no marker, but also never selected again once
+// the bootstrap filter (depth: {$exists: false}) stops matching.
+func TestDeduplicateCommentsKeepsPayoutFlag(t *testing.T) {
+	refs := []commentRef{
+		{Author: "alice", Permlink: "post1"},               // bootstrap queue
+		{Author: "alice", Permlink: "post1", Payout: true}, // payout queue, same doc
+		{Author: "bob", Permlink: "post2", Payout: true},   // payout queue
+		{Author: "bob", Permlink: "post2"},                 // bootstrap repeat
+	}
+
+	result := deduplicateComments(refs)
+
+	if len(result) != 2 {
+		t.Fatalf("expected 2 unique refs, got %d", len(result))
+	}
+	for _, ref := range result {
+		if !ref.Payout {
+			t.Errorf("%s/%s lost the payout flag in dedup", ref.Author, ref.Permlink)
+		}
+	}
+}
+
+// TestPayoutQueueFilter pins the payout queue's entry condition. The old one
+// keyed on `cashout_time`, `mode` and `pending_payout_value`, all of which are
+// either absent before a comment's first rescan or never written at all (`mode`
+// is an empty string on every document this chain writes), so the queue matched
+// nothing and no comment was ever rescanned after it paid out. The condition is
+// now expressed in fields the comment handler and this rescanner own.
+func TestPayoutQueueFilter(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	r := &CommentRescanner{payoutWindowDays: 30}
+
+	filter := r.payoutQueueFilter(now)
+
+	created, ok := filter["created"].(bson.M)
+	if !ok {
+		t.Fatalf("created is %T, want bson.M", filter["created"])
+	}
+	if got, want := created["$lt"], now.Add(-174*time.Hour); !got.(time.Time).Equal(want) {
+		t.Errorf("created.$lt = %v, want %v (168h cashout window + 6h ingest buffer)", got, want)
+	}
+	if got, want := created["$gte"], now.AddDate(0, 0, -30); !got.(time.Time).Equal(want) {
+		t.Errorf("created.$gte = %v, want %v (payout window bound)", got, want)
+	}
+
+	marker, ok := filter["payout_scanned_at"].(bson.M)
+	if !ok {
+		t.Fatalf("payout_scanned_at is %T, want bson.M", filter["payout_scanned_at"])
+	}
+	if exists, ok := marker["$exists"]; !ok || exists != false {
+		t.Errorf("payout_scanned_at = %v, want {$exists: false}", marker)
+	}
+
+	// Retries are bounded by the attempt counter, and the counter has to be
+	// matched through $not so that a document without the field (every comment
+	// the queue never tried) still qualifies.
+	attempts, ok := filter["payout_scan_attempts"].(bson.M)
+	if !ok {
+		t.Fatalf("payout_scan_attempts is %T, want bson.M", filter["payout_scan_attempts"])
+	}
+	not, ok := attempts["$not"].(bson.M)
+	if !ok {
+		t.Fatalf("payout_scan_attempts.$not is %T, want bson.M", attempts["$not"])
+	}
+	if got, ok := not["$gte"].(int); !ok || got != payoutMaxAttempts {
+		t.Errorf("payout_scan_attempts.$not.$gte = %v, want %d", not["$gte"], payoutMaxAttempts)
+	}
+	if _, ok := attempts["$lt"]; ok {
+		t.Error("$lt does not match a missing field; the payout filter must use $not/$gte " +
+			"or every never-tried comment drops out of the queue")
+	}
+
+	// Replies carry payouts on the same clock, so the queue must not narrow
+	// itself to top-level comments.
+	for _, dead := range []string{"cashout_time", "mode", "depth", "pending_payout_value"} {
+		if _, ok := filter[dead]; ok {
+			t.Errorf("%q is back in the payout queue filter; it is written only by the "+
+				"rescan this queue is supposed to perform, so the queue stops matching", dead)
+		}
 	}
 }
 

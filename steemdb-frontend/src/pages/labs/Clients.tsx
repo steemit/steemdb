@@ -92,7 +92,7 @@ export function ClientsPage() {
         </CardHeader>
         <CardContent className="space-y-1 text-sm text-muted-foreground">
           <p>
-            {windowFrom && windowTo ? `${windowFrom} to ${windowTo} (UTC)` : 'Last 90 days (UTC)'}
+            {windowFrom && windowTo ? `${windowFrom} to ${windowTo} (UTC)` : 'Recent window (UTC)'}
             {' · '}
             {formatNumber(clientCount)} clients
             {clientCount > TOP_CLIENTS ? ` · top ${TOP_CLIENTS} shown` : ''}
@@ -110,6 +110,14 @@ export function ClientsPage() {
             </p>
           )}
           {updatedAt && <p>Snapshot refreshed {updatedAt}.</p>}
+          {/* The payout window is 7 days, so the newest days of the window are
+              always still accruing: their reward entry is the chain's current
+              estimate, not a settled figure. Saying so is cheaper than letting a
+              reader compare a settled day with an unsettled one. */}
+          <p>
+            A comment pays out seven days after it is published, so the most recent seven days
+            still carry pre-payout estimates rather than final rewards.
+          </p>
         </CardContent>
       </Card>
 
@@ -159,7 +167,7 @@ export function ClientsPage() {
               total_pending_payout_value), all SBD assets (labelled STEEM
               before, inflating every figure). */}
           <CardDescription>
-            Author rewards (SBD) on comments published through each client
+            Payouts (SBD) attributed to comments published through each client
           </CardDescription>
         </CardHeader>
         <CardContent>

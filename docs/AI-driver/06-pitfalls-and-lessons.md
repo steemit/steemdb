@@ -246,6 +246,55 @@ narrowed in the projection, not assumed away by the pre-filter.
   without the guard it fails at "snapshot not written", not at a count
   assertion — which is what a broken tick actually looks like.
 
+### A7. A queue whose entry condition reads the state it is supposed to produce (2026-12, found in the labs review)
+
+`comment_rescanner` queue 2 was written to "re-fetch comments whose payout has
+settled", and its filter said so:
+
+```go
+{"cashout_time": {"$lt": now},
+ "mode": {"$in": []string{"first_payout", "second_payout"}},
+ "depth": 0,
+ "pending_payout_value": {"$gt": 0}}
+```
+
+Every one of those four fields is written **by the rescan the queue triggers**,
+not by the comment op: `cashout_time`, `depth` and the payout fields arrive with
+the first `get_content` snapshot, and `mode` is written empty on this chain for
+every document (`get_content` returns `""`), so the `$in` could never match. For
+a comment whose only writer so far is the handler — which is every comment that
+has not been rescanned yet — all four are absent, so the query matched nothing.
+Queue 2 was dead from the day it was written: not slow, not behind, dead.
+
+The damage is silent and lands on whoever reads payout fields. A comment created
+on day D is rescanned by the recent queue (window 3 days, staleness 6h) up to
+about D+3, four days before its payout; after that nothing touches it. So every
+comment kept the `pending_payout_value` estimate captured mid-week forever, and
+the labs/clients reward column read as near-zero on most days — 70 of 91 days in
+the first audit, still 59 of 91 three weeks later. Nothing errored; the board
+looked plausible because the counts were right.
+
+- **Rule**: a queue's entry condition may only read fields written by a *different*
+  writer than the one it produces. State the writer inventory for each field in
+  the filter — as with the `$type` guard in A6, the question is "who shapes this
+  value", and here the answer was "the stage I am about to run".
+- **Completion needs its own marker.** A queue that selects on a *negative*
+  condition (field absent) has no way to say "done" unless it writes one:
+  queue 1 uses `scanned` staleness, queue 2 now writes `payout_scanned_at` and
+  selects `{$exists: false}` within a bounded `created` range. Bound the range
+  too — an unbounded "field absent" selector enqueues the entire back catalogue
+  on the first tick.
+- **Mark on failure as well.** Ordered oldest-first, one comment that can never
+  be fetched (deleted, permlink rejected by the node) holds the head of the queue
+  and freezes every later comment's payout behind it. The marker is written on
+  both outcomes and `payout_scan_error` keeps the failures findable by a repair
+  pass.
+- **Corollary for tests**: assert the selected set against real documents, not
+  the filter's shape. The regression test seeds a settled comment with `depth`,
+  one without any rescan-written field at all, a reply, one already marked, one
+  too young and one too old — the old filter matched exactly the first, the new
+  one matches the first three.
+
 ### B. Reader imagining writer's fields
 `Vote.Time`, `Reblog.BlockNum`, phantom indexes on `timestamp`/
 `last_update`, frontend types declaring string amounts. Every imagined

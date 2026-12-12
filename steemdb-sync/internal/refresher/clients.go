@@ -11,7 +11,15 @@ import (
 )
 
 // clientsWindowDays is the comment window scanned for client distribution.
-const clientsWindowDays = 90
+//
+// 30 days, not the 90 the legacy PHP page used: a comment's payout fields are
+// only final once the rescanner's past-payout queue has picked it up, and that
+// queue looks back the same 30 days (processor.comment_rescanner
+// .payout_window_days). Days older than the bound can never be corrected — their
+// reward is whatever estimate the recent-rescan queue captured a few hours after
+// publication — so showing them mixed with final days made the reward column
+// unreadable: 59 of 91 days read near-zero (measured 2026-11-06).
+const clientsWindowDays = 30
 
 // clientsRefresher aggregates client usage from comment.json_metadata.app
 // (legacy history.py update_clients) into status.clients-snapshot (consumed by
@@ -158,7 +166,7 @@ func (c *clientsRefresher) tick(ctx context.Context) {
 		return
 	}
 
-	// Same pipeline as legacy history.py: match 90d comments whose
+	// Same pipeline as legacy history.py: match window comments whose
 	// json_metadata.app is a non-empty string, group by client × day, then
 	// re-group per day with per-client count/reward arrays.
 	//

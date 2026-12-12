@@ -109,6 +109,16 @@ type CommentRescannerConfig struct {
 	Workers    int    `yaml:"workers"`
 	WindowDays int    `yaml:"window_days"`
 	StaleHours int    `yaml:"stale_hours"`
+	// PayoutWindowDays bounds the past-payout queue's look-back, in days. A
+	// comment enters that queue once `created` is older than ~7 days and leaves
+	// it when `payout_scanned_at` is written; the bound keeps a running
+	// deployment from enqueuing its whole back catalogue on the first tick.
+	PayoutWindowDays int `yaml:"payout_window_days"`
+	// PayoutBatchSize is the per-tick size of the past-payout queue. It is
+	// larger than BatchSize because the queue must keep up with every comment
+	// that crosses the 7-day mark (posts and replies), one get_content call
+	// each, while BatchSize is tuned for the recent queue's refresh rate.
+	PayoutBatchSize int `yaml:"payout_batch_size"`
 }
 
 // MongoConfig contains MongoDB connection settings
@@ -200,12 +210,14 @@ func Load(configPath string) (*Config, error) {
 				ColdStartPause: true,
 			},
 			CommentRescanner: CommentRescannerConfig{
-				Enabled:    true,
-				Interval:   "60s",
-				BatchSize:  100,
-				Workers:    5,
-				WindowDays: 3,
-				StaleHours: 6,
+				Enabled:          true,
+				Interval:         "60s",
+				BatchSize:        100,
+				Workers:          5,
+				WindowDays:       3,
+				StaleHours:       6,
+				PayoutWindowDays: 30,
+				PayoutBatchSize:  500,
 			},
 		},
 		Refresher: RefresherConfig{

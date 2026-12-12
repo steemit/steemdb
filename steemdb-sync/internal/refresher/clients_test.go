@@ -81,8 +81,11 @@ func TestClientsTickerAgainstMongo(t *testing.T) {
 		// json_metadata itself a top-level array: dot notation descends into it,
 		// so `app` also reads as an array. Same verdict — scanned, unattributed.
 		{"_id": "a/p9", "created": created, "json_metadata": []interface{}{bson.M{"app": "top/9.9"}}},
-		// Outside the 90-day window: ignored entirely.
+		// Outside the 30-day window: ignored entirely. -60 days is the case
+		// that tells the 30-day bound from the legacy 90-day one: it was
+		// inside the window (and counted) before the window was narrowed.
 		{"_id": "a/p6", "created": created.AddDate(0, 0, -120), "json_metadata": bson.M{"app": "old/1.0"}},
+		{"_id": "a/p10", "created": created.AddDate(0, 0, -60), "json_metadata": bson.M{"app": "mid/1.0"}},
 	}
 	for _, doc := range comments {
 		if _, err := db.Collection("comment").InsertOne(ctx, doc); err != nil {
@@ -122,7 +125,15 @@ func TestClientsTickerAgainstMongo(t *testing.T) {
 		t.Errorf("snapshot metadata missing: updated_at=%v window_from=%v window_to=%v",
 			snapshot.UpdatedAt, snapshot.WindowFrom, snapshot.WindowTo)
 	}
-	// 8 comments inside the 90-day window. Only 2 of them are attributed to a
+	// The window is 30 days: narrower than the legacy 90 because a day's reward
+	// is only final once the rescanner's past-payout queue (same 30-day bound)
+	// has refreshed the comments in it.
+	if snapshot.WindowFrom != nil && snapshot.WindowTo != nil {
+		if got := snapshot.WindowTo.Sub(*snapshot.WindowFrom); got < 29*24*time.Hour || got > 31*24*time.Hour {
+			t.Errorf("window spans %v, want ~30 days", got)
+		}
+	}
+	// 8 comments inside the 30-day window. Only 2 of them are attributed to a
 	// client (steemit/0.1.0 and dkscore-poststudio): the "/1.2.3" app leaves an
 	// empty client name and is dropped by the aggregation, and the three array
 	// apps (two nested under a document, one under a top-level json_metadata
