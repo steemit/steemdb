@@ -113,8 +113,8 @@ neither — the API now exposes `count`, `voter_count`, `post_count` and the top
    now carries `updated_at`, `window_from`, `window_to`, `posts_scanned` and
    `posts_with_app`; `GET /labs/clients` exposes them and only ships the
    per-day series on request (`?include=daily`, it was 98% of the payload and
-   nothing rendered it). `rewards` is SBD, the sum of the three payout legs
-   (`total_payout_value` + `pending_payout_value` +
+   nothing rendered it). `rewards` is SBD, the sum of the four payout legs
+   (`total_payout_value` + `curator_payout_value` + `pending_payout_value` +
    `total_pending_payout_value`), not STEEM. Both counters count comments
    (posts + replies), and `posts_with_app` re-applies the attribution
    predicate instead of testing `json_metadata.app != ""` — the latter counted

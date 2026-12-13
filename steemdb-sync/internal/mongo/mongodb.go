@@ -395,11 +395,15 @@ func indexInventory() []indexSpec {
 			}},
 		},
 		{
-			// sync comment_rescanner queue2: {depth: 0,
-			// pending_payout_value > 0, cashout_time < now,
-			// mode $in [first_payout, second_payout]}. depth + pending bound
-			// the scan to posts still awaiting payout; cashout_time and mode
-			// are residuals.
+			// sync comment_rescanner queue2 USED to run on this index
+			// ({depth: 0, pending_payout_value > 0, cashout_time < now,
+			// mode $in [...]}); that condition never matched a document (06,
+			// A7) and is gone. The payout queue now rides the {created: -1}
+			// index below (range + `payout_scanned_at` / `payout_scan_attempts`
+			// as residuals, sort created asc — traversed backwards). Kept for
+			// the web reads that filter depth with a pending-payout sort;
+			// candidate for removal once an explain confirms nobody else
+			// uses it.
 			collection: "comment",
 			model: mongo.IndexModel{Keys: bson.D{
 				{Key: "depth", Value: 1}, {Key: "pending_payout_value", Value: 1},
@@ -413,8 +417,9 @@ func indexInventory() []indexSpec {
 		},
 		{
 			// web labs_service.go GetRsharesAllocation/GetPendingPosts:
-			// created-range matches; sync refresher/clients.go 90-day window;
-			// comment_rescanner queue1 created bound.
+			// created-range matches; sync refresher/clients.go 30-day window;
+			// comment_rescanner queue1 created bound and the payout queue's
+			// created range (sorted asc, i.e. this index traversed backwards).
 			collection: "comment",
 			model:      mongo.IndexModel{Keys: bson.D{{Key: "created", Value: -1}}},
 		},

@@ -24,7 +24,14 @@ import (
 // Two queues (mirrors legacy sync.py update_queue):
 //  1. Recent posts rescan: comments created within window_days whose `scanned`
 //     is more than stale_hours old
-//  2. Past-payout rescan: comments with pending payout past cashout_time
+//  2. Past-payout rescan: comments old enough that their payout has settled and
+//     that carry no `payout_scanned_at` marker yet
+//
+// The payout queue is the only path that replaces a comment's pre-payout
+// estimate with its final payout, so every reader of comment payout fields
+// (the labs/clients reward column among them) depends on it having run: a
+// comment that never enters it keeps the `pending_payout_value` captured a few
+// hours after publication, forever.
 //
 // NOTE on `scanned`: it is written by the comment handler on every comment op
 // (edits included) as well as by this rescanner, so it means "the document was
@@ -47,7 +54,30 @@ type CommentRescanner struct {
 	workers     int
 	windowDays  int
 	staleHours  int
+
+	payoutWindowDays int
+	payoutBatchSize  int
 }
+
+// Payout-queue bounds.
+//
+// The entry condition is expressed in `created`, not in `cashout_time`: the
+// comment handler writes `created` for every comment op, while `cashout_time`
+// only exists once a comment has been rescanned — keying the queue on it made
+// the queue self-locking (it could only match documents whose first rescan had
+// already happened, and the payout fields it reads are exactly what that rescan
+// overwrites).
+//
+// The 174h is the 168h cashout window plus a 6h buffer for the payout op to be
+// ingested before the rescan goes looking for it. payoutWindowDays bounds the
+// look-back so a running deployment cannot enqueue its entire back catalogue on
+// the first tick; history older than the bound needs an explicit backfill, not
+// an unbounded queue.
+const (
+	payoutSettleDelay       = 174 * time.Hour
+	defaultPayoutWindowDays = 30
+	defaultPayoutBatchSize  = 500
+)
 
 // NewCommentRescanner creates a new CommentRescanner from the processor context.
 func NewCommentRescanner(ctx *Context) (*CommentRescanner, error) {
@@ -76,18 +106,30 @@ func NewCommentRescanner(ctx *Context) (*CommentRescanner, error) {
 		staleHours = 6
 	}
 
+	payoutWindowDays := ctx.Cfg.Processor.CommentRescanner.PayoutWindowDays
+	if payoutWindowDays <= 0 {
+		payoutWindowDays = defaultPayoutWindowDays
+	}
+
+	payoutBatchSize := ctx.Cfg.Processor.CommentRescanner.PayoutBatchSize
+	if payoutBatchSize <= 0 {
+		payoutBatchSize = defaultPayoutBatchSize
+	}
+
 	db := ctx.MongoClient.Database()
 
 	return &CommentRescanner{
-		cfg:        ctx.Cfg,
-		rpcClient:  ctx.RPCClient,
-		commentCol: db.Collection("comment"),
-		statusCol:  db.Collection("status"),
-		interval:   interval,
-		batchSize:  batchSize,
-		workers:    workers,
-		windowDays: windowDays,
-		staleHours: staleHours,
+		cfg:              ctx.Cfg,
+		rpcClient:        ctx.RPCClient,
+		commentCol:       db.Collection("comment"),
+		statusCol:        db.Collection("status"),
+		interval:         interval,
+		batchSize:        batchSize,
+		workers:          workers,
+		windowDays:       windowDays,
+		staleHours:       staleHours,
+		payoutWindowDays: payoutWindowDays,
+		payoutBatchSize:  payoutBatchSize,
 	}, nil
 }
 
@@ -127,15 +169,21 @@ func (r *CommentRescanner) tick(ctx context.Context) {
 		"scanned": bson.M{"$lt": scanIgnore},
 	})
 
-	// Queue 2: Past-payout comments needing rescan
-	// Note: depth and mode fields may not exist yet (pre-rescan). This query
-	// will only match comments that already have these fields from a prior rescan.
-	queue2 := r.findComments(ctx, bson.M{
-		"cashout_time":           bson.M{"$lt": now},
-		"mode":                   bson.M{"$in": []string{"first_payout", "second_payout"}},
-		"depth":                  0,
-		"pending_payout_value":   bson.M{"$gt": 0},
-	})
+	// Queue 2: Past-payout comments needing rescan.
+	//
+	// The previous filter keyed on `cashout_time`, `mode` and `pending_payout_value`:
+	// `cashout_time` and `depth` only exist after a first rescan, `mode` is an
+	// empty string on every document this chain writes, and a settled comment
+	// carries pending_payout_value 0 — so the queue matched nothing and no
+	// comment was ever rescanned after its payout. The comment kept the estimate
+	// the recent queue captured a few hours after publication (a comment created
+	// on day D is last touched by queue 1 on day D+3, four days before it pays
+	// out), which is why whole days of the labs/clients reward column read as
+	// near-zero. See payoutQueueFilter for the replacement condition.
+	queue2 := r.findCommentsWithSort(ctx, r.payoutQueueFilter(now), r.payoutBatchSize, bson.M{"created": 1})
+	for i := range queue2 {
+		queue2[i].Payout = true
+	}
 
 	// Bootstrap queue: comments that have never been rescanned (no depth field).
 	// This handles the initial population of dynamic fields for comments created
@@ -159,14 +207,82 @@ func (r *CommentRescanner) tick(ctx context.Context) {
 	r.processBatch(ctx, all)
 }
 
+// payoutMaxAttempts caps how often the queue retries a comment whose
+// get_content call keeps failing before it gives up on it.
+const payoutMaxAttempts = 3
+
+// payoutQueueFilter selects the comments whose payout has settled and that have
+// not been rescanned since.
+//
+// Every field in it is written by the comment handler or by this rescanner's
+// marker, never by the payout it is looking for: an entry condition that
+// depends on the state the queue is supposed to produce cannot fire.
+//
+// Replies are included on purpose — they pay out on the same 7-day clock, and
+// the boards that read payouts (clients rewards, rshares) count them.
+//
+// `$not: {$gte: n}` is used instead of `{$lt: n}` because it also matches a
+// document without the field at all — the normal state of every comment the
+// queue has never tried.
+func (r *CommentRescanner) payoutQueueFilter(now time.Time) bson.M {
+	return bson.M{
+		"created": bson.M{
+			"$lt":  now.Add(-payoutSettleDelay),
+			"$gte": now.AddDate(0, 0, -r.payoutWindowDays),
+		},
+		"payout_scanned_at":    bson.M{"$exists": false},
+		"payout_scan_attempts": bson.M{"$not": bson.M{"$gte": payoutMaxAttempts}},
+	}
+}
+
+// markPayoutScanned records the outcome of a payout-queue rescan.
+//
+// Success writes `payout_scanned_at`, which is the only thing that removes a
+// comment from the queue and therefore the only field that may be read as "this
+// document's payout fields are final".
+//
+// Failure increments `payout_scan_attempts` instead: the queue is ordered
+// oldest-first, so retrying a transient node error on the next tick must not
+// mean losing the comment forever, and giving up must not mean letting one
+// unfetchable document (deleted, or a permlink the node keeps rejecting) hold
+// the head of the queue and freeze every later payout behind it. After
+// payoutMaxAttempts failures the filter stops selecting it, and
+// `payout_scan_error` keeps it findable for a repair pass.
+func (r *CommentRescanner) markPayoutScanned(ctx context.Context, ref commentRef, rescanErr error) {
+	set := bson.M{}
+	update := bson.M{}
+	if rescanErr != nil {
+		update["$inc"] = bson.M{"payout_scan_attempts": 1}
+		set["payout_scan_error"] = rescanErr.Error()
+	} else {
+		set["payout_scanned_at"] = time.Now().UTC()
+	}
+	update["$set"] = set
+
+	if _, err := r.commentCol.UpdateOne(ctx,
+		bson.M{"_id": ref.Author + "/" + ref.Permlink},
+		update,
+	); err != nil {
+		log.Printf("[CommentRescanner] Failed to record payout scan for %s/%s: %v", ref.Author, ref.Permlink, err)
+	}
+}
+
 // findComments queries the comment collection for documents matching the filter.
 // Returns a slice of {author, permlink} pairs.
 func (r *CommentRescanner) findComments(ctx context.Context, filter bson.M) []commentRef {
+	return r.findCommentsWithSort(ctx, filter, r.batchSize, bson.M{"scanned": 1})
+}
+
+// findCommentsWithSort is findComments with an explicit batch size and sort
+// order. The sort decides which documents a batch covers when the queue is
+// longer than one batch: the recent queue drains by staleness, the payout queue
+// by creation time so the oldest unsettled payout is finalised first.
+func (r *CommentRescanner) findCommentsWithSort(ctx context.Context, filter bson.M, limit int, sort bson.M) []commentRef {
 	cursor, err := r.commentCol.Find(ctx, filter,
 		options.Find().
 			SetProjection(bson.M{"author": 1, "permlink": 1}).
-			SetSort(bson.M{"scanned": 1}).
-			SetLimit(int64(r.batchSize)),
+			SetSort(sort).
+			SetLimit(int64(limit)),
 	)
 	if err != nil {
 		log.Printf("[CommentRescanner] Error querying comments: %v", err)
@@ -212,6 +328,11 @@ func (r *CommentRescanner) processBatch(ctx context.Context, refs []commentRef) 
 			defer func() { <-sem }()
 
 			err := r.rescanOne(ctx, ref)
+			if ref.Payout {
+				// Written after the rescan so `payout_scanned_at` is at least as
+				// late as the payout snapshot it certifies.
+				r.markPayoutScanned(ctx, ref, err)
+			}
 			mu.Lock()
 			if err != nil {
 				failed++
@@ -382,21 +503,30 @@ func transformRawMsgToFloat(m map[string]interface{}, key string) {
 // --- Helpers ---
 
 // commentRef is a reference to a comment document by author/permlink.
+// Payout marks a ref that came from the payout queue, so the caller knows to
+// write the payout marker once the attempt is over.
 type commentRef struct {
 	Author   string
 	Permlink string
+	Payout   bool
 }
 
-// deduplicateComments removes duplicate author/permlink pairs.
+// deduplicateComments removes duplicate author/permlink pairs, keeping the union
+// of the queue flags: a never-rescanned comment is selected by both the bootstrap
+// queue and (once it is old enough) the payout queue, and dropping the payout
+// flag with the duplicate would leave it unscanned by the payout queue forever,
+// because the marker is only written for refs that carry the flag.
 func deduplicateComments(refs []commentRef) []commentRef {
-	seen := make(map[string]bool, len(refs))
+	seen := make(map[string]int, len(refs))
 	result := make([]commentRef, 0, len(refs))
 	for _, r := range refs {
 		key := r.Author + "/" + r.Permlink
-		if !seen[key] {
-			seen[key] = true
-			result = append(result, r)
+		if idx, ok := seen[key]; ok {
+			result[idx].Payout = result[idx].Payout || r.Payout
+			continue
 		}
+		seen[key] = len(result)
+		result = append(result, r)
 	}
 	return result
 }

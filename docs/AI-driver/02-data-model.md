@@ -93,7 +93,7 @@ top 200 authors plus their 10 heaviest downvoters. It exists because the
 underlying aggregation over `vote` (`weight<0`, ~7.7M documents) cannot run
 on a request path (see 04-web-service.md); `steemdb-web` only reads it.
 
-`status.clients-snapshot` (`_id=clients-snapshot`, 90-day window, written by
+`status.clients-snapshot` (`_id=clients-snapshot`, 30-day window, written by
 the refresher's clients ticker) holds the labs/clients board:
 `data[] = {_id: {doy, year, month, day, dow}, clients: [{client, count,
 reward}], reward, total}` plus the snapshot metadata `updated_at`,
@@ -101,13 +101,29 @@ reward}], reward, total}` plus the snapshot metadata `updated_at`,
 part of `comment.json_metadata.app` before the first `/` (a version suffix is
 optional — it must not gate attribution), `count` is attributed comments
 (posts and replies — the same set `posts_scanned` counts) and
-`reward` is **SBD**, the sum of all three payout legs SteemDB stores per
-comment: `total_payout_value + pending_payout_value + total_pending_payout_value`
+`reward` is **SBD**, the sum of all four payout legs SteemDB stores per
+comment: `total_payout_value (author) + curator_payout_value (curator) +
+pending_payout_value + total_pending_payout_value`
 (summed with `$sum`, which ignores a missing leg; the older `$add` returned null
 as soon as one leg was absent and zeroed the whole day).
 The legs overlap in meaning; they are summed as written, so the figure is "the
-payout legs summed", not "SBD already paid out". The metadata is what makes the
-snapshot auditable: `posts_scanned` counts every **comment** in the window
+payout legs summed", not "SBD already paid out". The curator leg is what keeps
+settled and pending days comparable: a comment still accruing reports the whole
+pool as `pending_payout_value`, while a settled one splits into
+`total_payout_value` (author) + `curator_payout_value` (curator) — summing only
+the author leg would drop the curator share (~25%) exactly at payout, and since
+the newest seven days of any window are always still pending, that step would
+sit inside the board rather than at its edge.
+The window is 30 days, matched to the rescanner's `payout_window_days`: a
+comment's payout fields are final only after the past-payout queue has fetched
+it (7 days after `created` + buffer), and days older than the queue's look-back
+would otherwise sit in the same list as final days while their reward is still
+the estimate captured a few hours after publication. Inside the 30 days the most
+recent 7 are always pre-payout estimates (posts are still accruing), which is
+why the page says so instead of leaving the two kinds of day unlabelled.
+
+The metadata is what makes the snapshot auditable: `posts_scanned` counts every
+**comment** in the window
 (posts *and* replies — it is a coverage denominator, not a post count),
 `posts_with_app` counts the ones the per-client lists actually attribute (same
 predicate, so an app string like `/1.2.3` that trims to an empty client name is
