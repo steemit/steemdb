@@ -81,6 +81,14 @@ func TestClientsTickerAgainstMongo(t *testing.T) {
 		// json_metadata itself a top-level array: dot notation descends into it,
 		// so `app` also reads as an array. Same verdict — scanned, unattributed.
 		{"_id": "a/p9", "created": created, "json_metadata": []interface{}{bson.M{"app": "top/9.9"}}},
+		// Settled comment: past payout, so the author and curator legs are
+		// populated and the pending legs are 0. Its reward must be author +
+		// curator (8), because that is the whole pool a still-pending
+		// comment reports as pending_payout_value — the two kinds of day sit
+		// side by side in one window, so the two kinds of comment have to
+		// contribute on the same basis.
+		{"_id": "a/p11", "created": created, "json_metadata": bson.M{"app": "steemit/0.1.0"},
+			"total_payout_value": 6.0, "curator_payout_value": 2.0, "pending_payout_value": 0.0},
 		// Outside the 30-day window: ignored entirely. -60 days is the case
 		// that tells the 30-day bound from the legacy 90-day one: it was
 		// inside the window (and counted) before the window was narrowed.
@@ -133,15 +141,15 @@ func TestClientsTickerAgainstMongo(t *testing.T) {
 			t.Errorf("window spans %v, want ~30 days", got)
 		}
 	}
-	// 8 comments inside the 30-day window. Only 2 of them are attributed to a
-	// client (steemit/0.1.0 and dkscore-poststudio): the "/1.2.3" app leaves an
+	// 9 comments inside the 30-day window. Only 3 of them are attributed to a
+	// client (steemit/0.1.0 x2 and dkscore-poststudio): the "/1.2.3" app leaves an
 	// empty client name and is dropped by the aggregation, and the three array
 	// apps (two nested under a document, one under a top-level json_metadata
 	// array) are dropped by the same match, so none of them may be counted as
 	// attributed — counting them made the coverage claim a post the client
 	// lists did not contain.
-	if snapshot.PostsScanned != 8 || snapshot.PostsWithApp != 2 {
-		t.Errorf("coverage = %d/%d, want 2/8 (the out-of-window comment is not scanned; \"/1.2.3\" and the array apps are scanned but unattributed)",
+	if snapshot.PostsScanned != 9 || snapshot.PostsWithApp != 3 {
+		t.Errorf("coverage = %d/%d, want 3/9 (the out-of-window comments are not scanned; \"/1.2.3\" and the array apps are scanned but unattributed)",
 			snapshot.PostsWithApp, snapshot.PostsScanned)
 	}
 
@@ -149,8 +157,10 @@ func TestClientsTickerAgainstMongo(t *testing.T) {
 		t.Fatalf("snapshot has %d days, want 1: %+v", len(snapshot.Data), snapshot.Data)
 	}
 	day := snapshot.Data[0]
-	if day.Total != 2 || day.Reward != 15.0 {
-		t.Errorf("day totals = %d posts / %v SBD, want 2/15 (10 + 5)", day.Total, day.Reward)
+	// 10 (pending-only post) + 5 (pending-only post) + 8 (settled: author 6 +
+	// curator 2).
+	if day.Total != 3 || day.Reward != 23.0 {
+		t.Errorf("day totals = %d posts / %v SBD, want 3/23 (10 + 5 + 6+2)", day.Total, day.Reward)
 	}
 
 	byClient := map[string]float64{}
@@ -159,8 +169,9 @@ func TestClientsTickerAgainstMongo(t *testing.T) {
 		byClient[entry.Client] = entry.Reward
 		counts[entry.Client] = entry.Count
 	}
-	if counts["steemit"] != 1 || byClient["steemit"] != 10.0 {
-		t.Errorf("steemit = %d posts / %v SBD, want 1/10", counts["steemit"], byClient["steemit"])
+	if counts["steemit"] != 2 || byClient["steemit"] != 18.0 {
+		t.Errorf("steemit = %d posts / %v SBD, want 2/18 (10 pending + 6+2 settled; the curator leg must not be dropped)",
+			counts["steemit"], byClient["steemit"])
 	}
 	if counts["dkscore-poststudio"] != 1 {
 		t.Errorf("dkscore-poststudio missing from the snapshot; a client name does not need a /version suffix")

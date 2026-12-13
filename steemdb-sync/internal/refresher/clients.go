@@ -191,14 +191,26 @@ func (c *clientsRefresher) tick(ctx context.Context) {
 			"$project": bson.M{
 				"created": 1,
 				"client":  clientNameExpr(),
-				// The reward legs, all three of what SteemDB stores per
-				// comment: total_payout_value (already paid), pending_payout_value
-				// (still accruing in the payout window) and
-				// total_pending_payout_value (the chain's running estimate for the
-				// same window). They are summed as written — the legs overlap in
-				// meaning, and dropping one would silently change every historical
-				// figure — so the column is "the payout legs summed", not "SBD
-				// paid out".
+				// The reward legs, all four of what SteemDB stores per
+				// comment: total_payout_value (author share, set at payout),
+				// curator_payout_value (curator share, set at payout),
+				// pending_payout_value (the whole pool while the comment is
+				// still accruing) and total_pending_payout_value (the chain's
+				// running estimate for the same window). They are summed as
+				// written — the legs overlap in meaning, and dropping one would
+				// silently change every historical figure — so the column is
+				// "the payout legs summed", not "SBD paid out".
+				//
+				// The curator leg is what keeps a day comparable to its
+				// neighbours. Before the rescanner's payout queue worked
+				// (comment_rescanner.go), a settled comment kept its
+				// pre-payout `pending_payout_value`, which is the WHOLE pool;
+				// once the queue refreshes it, the only populated legs are
+				// total_payout_value (author) and curator_payout_value
+				// (curator). Summing the author leg alone would drop ~25% off
+				// every settled day and put a step in the series exactly where
+				// a comment pays out — including inside one window, since the
+				// newest seven days are always still pending.
 				//
 				// `$sum` over an array ignores null/missing operands, so a comment
 				// without payout fields contributes 0 instead of turning the whole
@@ -206,9 +218,10 @@ func (c *clientsRefresher) tick(ctx context.Context) {
 				// of 91 days read reward 0 while the post counts were right. The
 				// `$ifNull` guards below are therefore belt-and-braces — removing
 				// them changes nothing (verified on mongo 4.4), and they cost one
-				// stage per leg in an aggregation that runs over a 90-day window.
+				// stage per leg in an aggregation that runs over the window.
 				"reward": bson.M{"$sum": []interface{}{
 					bson.M{"$ifNull": []interface{}{"$total_payout_value", 0}},
+					bson.M{"$ifNull": []interface{}{"$curator_payout_value", 0}},
 					bson.M{"$ifNull": []interface{}{"$pending_payout_value", 0}},
 					bson.M{"$ifNull": []interface{}{"$total_pending_payout_value", 0}},
 				}},

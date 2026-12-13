@@ -162,12 +162,14 @@ export function ClientsPage() {
       <Card>
         <CardHeader>
           <CardTitle>Top Clients by Rewards</CardTitle>
-          {/* SBD, not STEEM: the snapshot sums the three payout legs
-              (total_payout_value + pending_payout_value +
-              total_pending_payout_value), all SBD assets (labelled STEEM
-              before, inflating every figure). */}
+          {/* SBD, not STEEM: the snapshot sums the four payout legs
+              (total_payout_value + curator_payout_value + pending_payout_value
+              + total_pending_payout_value), all SBD assets (labelled STEEM
+              before, inflating every figure). Author + curator together is the
+              whole pool, which is what a still-pending comment reports, so a
+              settled day is not quietly 25% short of its neighbours. */}
           <CardDescription>
-            Payouts (SBD) attributed to comments published through each client
+            Payouts (SBD, author + curation) attributed to comments published through each client
           </CardDescription>
         </CardHeader>
         <CardContent>

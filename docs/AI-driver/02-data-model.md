@@ -101,12 +101,19 @@ reward}], reward, total}` plus the snapshot metadata `updated_at`,
 part of `comment.json_metadata.app` before the first `/` (a version suffix is
 optional — it must not gate attribution), `count` is attributed comments
 (posts and replies — the same set `posts_scanned` counts) and
-`reward` is **SBD**, the sum of all three payout legs SteemDB stores per
-comment: `total_payout_value + pending_payout_value + total_pending_payout_value`
+`reward` is **SBD**, the sum of all four payout legs SteemDB stores per
+comment: `total_payout_value (author) + curator_payout_value (curator) +
+pending_payout_value + total_pending_payout_value`
 (summed with `$sum`, which ignores a missing leg; the older `$add` returned null
 as soon as one leg was absent and zeroed the whole day).
 The legs overlap in meaning; they are summed as written, so the figure is "the
-payout legs summed", not "SBD already paid out".
+payout legs summed", not "SBD already paid out". The curator leg is what keeps
+settled and pending days comparable: a comment still accruing reports the whole
+pool as `pending_payout_value`, while a settled one splits into
+`total_payout_value` (author) + `curator_payout_value` (curator) — summing only
+the author leg would drop the curator share (~25%) exactly at payout, and since
+the newest seven days of any window are always still pending, that step would
+sit inside the board rather than at its edge.
 The window is 30 days, matched to the rescanner's `payout_window_days`: a
 comment's payout fields are final only after the past-payout queue has fetched
 it (7 days after `created` + buffer), and days older than the queue's look-back
